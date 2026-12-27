@@ -134,6 +134,12 @@ rerun scene0000_00.rrd
 
 ### Evaluation
 
+Evaluation reports malformed prediction and ground-truth records by scene.
+Pass `--strict-layouts` to stop on a malformed record or an unresolved wall
+reference. In Python, `Layout(text).rejected_lines` lists the rejected line
+numbers and reasons. `Layout(text, strict=True)` raises `LayoutParseError`
+with the same diagnostics.
+
 To evaluate the performance of SpatialLM, we provide `eval.py` script that reports the benchmark results on the SpatialLM-Testset in the table below in section [Benchmark Results](#benchmark-results).
 
 Download the testset:

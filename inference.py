@@ -118,6 +118,12 @@ def generate_layout(
 
     layout_str = "".join(generate_texts)
     layout = Layout(layout_str)
+    if layout.rejected_lines:
+        issue = layout.rejected_lines[0]
+        print(
+            f"Rejected {len(layout.rejected_lines)} layout lines. "
+            f"Line {issue.line_number}: {issue.reason}"
+        )
     layout.undiscretize_and_unnormalize(num_bins=model.config.point_config["num_bins"])
     return layout
 

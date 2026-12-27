@@ -389,6 +389,10 @@ if __name__ == "__main__":
     )
     parser.add_argument("--label_from", type=str, default="spatiallm59")
     parser.add_argument("--label_to", type=str, default="spatiallm20")
+    parser.add_argument(
+        "--strict-layouts", action="store_true",
+        help="Reject scenes containing malformed layouts",
+    )
     args = parser.parse_args()
 
     df = pd.read_csv(args.metadata)
@@ -400,9 +404,14 @@ if __name__ == "__main__":
     for scene_id in scene_id_list:
         log.info(f"Evaluating scene {scene_id}")
         with open(os.path.join(args.pred_dir, f"{scene_id}.txt"), "r") as f:
-            pred_layout = Layout(f.read())
+            pred_layout = Layout(f.read(), strict=args.strict_layouts)
         with open(os.path.join(args.gt_dir, f"{scene_id}.txt"), "r") as f:
-            gt_layout = Layout(f.read())
+            gt_layout = Layout(f.read(), strict=args.strict_layouts)
+        if pred_layout.rejected_lines or gt_layout.rejected_lines:
+            log.warning(
+                "Rejected layout lines in %s (prediction: %d, ground truth: %d)",
+                scene_id, len(pred_layout.rejected_lines), len(gt_layout.rejected_lines),
+            )
         pred_layout.bboxes = assign_class_map(pred_layout.bboxes, class_map)
         gt_layout.bboxes = assign_class_map(gt_layout.bboxes, class_map)
         assign_minimum_scale(pred_layout.bboxes, minimum_scale=0.1)
