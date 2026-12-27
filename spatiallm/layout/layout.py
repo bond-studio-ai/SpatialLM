@@ -1,112 +1,107 @@
+from dataclasses import dataclass
+
 import numpy as np
 from scipy.spatial.transform import Rotation as R
 from spatiallm.layout.entity import Wall, Door, Window, Bbox, NORMALIZATION_PRESET
 
 
+@dataclass(frozen=True)
+class RejectedLayoutLine:
+    line_number: int
+    reason: str
+
+
+class LayoutParseError(ValueError):
+    def __init__(self, rejected_lines: tuple[RejectedLayoutLine, ...]):
+        self.rejected_lines = rejected_lines
+        first = rejected_lines[0]
+        super().__init__(
+            f"Rejected {len(rejected_lines)} layout lines. Line {first.line_number}: {first.reason}"
+        )
+
+
+_ENTITY_TYPES = {
+    "wall": (Wall, 8),
+    "door": (Door, 6),
+    "window": (Window, 6),
+    "bbox": (Bbox, 8),
+}
+
+
+def _parse_entity(line: str) -> Wall | Door | Window | Bbox:
+    label, assignment, expression = line.partition("=")
+    kind, separator, id_text = label.strip().partition("_")
+    if not assignment or not separator:
+        raise ValueError("expected an entity declaration")
+    if kind not in _ENTITY_TYPES:
+        raise ValueError("unrecognized entity type")
+    try:
+        entity_id = int(id_text)
+    except ValueError:
+        raise ValueError("entity ID must be an integer") from None
+
+    entity_type, param_count = _ENTITY_TYPES[kind]
+    constructor, opening, params_text = expression.strip().partition("(")
+    if not opening or constructor.strip().lower() != kind or not params_text.endswith(")"):
+        raise ValueError(f"expected a {entity_type.__name__} declaration")
+    params = [param.strip() for param in params_text[:-1].split(",")]
+    if len(params) != param_count or not all(params):
+        raise ValueError(f"expected {param_count} {kind} parameters")
+    if entity_type in (Door, Window):
+        ref_type, _, wall_id = params[0].partition("_")
+        if ref_type != "wall":
+            raise ValueError("expected a wall reference")
+        params[0] = wall_id
+    try:
+        return entity_type(entity_id, *params)
+    except ValueError:
+        raise ValueError(f"invalid {kind} parameter") from None
+
+
 class Layout:
-    def __init__(self, s: str = None):
+    def __init__(self, s: str = None, *, strict: bool = False):
+        self.rejected_lines: tuple[RejectedLayoutLine, ...] = ()
         self.walls = []
         self.doors = []
         self.windows = []
         self.bboxes = []
 
         if s:
-            self.from_str(s)
+            self.from_str(s, strict=strict)
 
     @staticmethod
     def get_grid_size(num_bins):
         world_min, world_max = NORMALIZATION_PRESET["world"]
         return (world_max - world_min) / num_bins
 
-    def from_str(self, s: str):
-        s = s.lstrip("\n")
-        lines = s.split("\n")
-        # wall lookup table
-        existing_walls = []
-        for line in lines:
-            try:
-                label = line.split("=")[0]
-                entity_id = int(label.split("_")[1])
-                entity_label = label.split("_")[0]
-
-                # extract params
-                start_pos = line.find("(")
-                end_pos = line.find(")")
-                params = line[start_pos + 1 : end_pos].split(",")
-
-                if entity_label == Wall.entity_label:
-                    wall_args = [
-                        "ax",
-                        "ay",
-                        "az",
-                        "bx",
-                        "by",
-                        "bz",
-                        "height",
-                        "thickness",
-                    ]
-                    wall_params = dict(zip(wall_args, params[0:8]))
-                    entity = Wall(id=entity_id, **wall_params)
-                    existing_walls.append(entity_id)
-                    self.walls.append(entity)
-                elif entity_label == Door.entity_label:
-                    wall_id = int(params[0].split("_")[1])
-                    if wall_id not in existing_walls:
-                        continue
-
-                    door_args = [
-                        "position_x",
-                        "position_y",
-                        "position_z",
-                        "width",
-                        "height",
-                    ]
-                    door_params = dict(zip(door_args, params[1:6]))
-                    entity = Door(
-                        id=entity_id,
-                        wall_id=wall_id,
-                        **door_params,
-                    )
-                    self.doors.append(entity)
-                elif entity_label == Window.entity_label:
-                    wall_id = int(params[0].split("_")[1])
-                    if wall_id not in existing_walls:
-                        continue
-
-                    window_args = [
-                        "position_x",
-                        "position_y",
-                        "position_z",
-                        "width",
-                        "height",
-                    ]
-                    window_params = dict(zip(window_args, params[1:6]))
-                    entity = Window(
-                        id=entity_id,
-                        wall_id=wall_id,
-                        **window_params,
-                    )
-                    self.windows.append(entity)
-                elif entity_label == Bbox.entity_label:
-                    class_name = params[0]
-                    bbox_args = [
-                        "position_x",
-                        "position_y",
-                        "position_z",
-                        "angle_z",
-                        "scale_x",
-                        "scale_y",
-                        "scale_z",
-                    ]
-                    bbox_params = dict(zip(bbox_args, params[1:8]))
-                    entity = Bbox(
-                        id=entity_id,
-                        class_name=class_name,
-                        **bbox_params,
-                    )
-                    self.bboxes.append(entity)
-            except Exception as e:
+    def from_str(self, s: str, *, strict: bool = False):
+        """Append valid declarations and record rejected lines from this parse."""
+        rejected = []
+        declarations = []
+        for line_number, line in enumerate(s.splitlines(), 1):
+            if not line.strip():
                 continue
+            try:
+                declarations.append((line_number, _parse_entity(line)))
+            except ValueError as error:
+                rejected.append(RejectedLayoutLine(line_number, str(error)))
+
+        wall_ids = {wall.id for wall in self.walls}
+        wall_ids.update(entity.id for _, entity in declarations if isinstance(entity, Wall))
+        entities = {Wall: [], Door: [], Window: [], Bbox: []}
+        for line_number, entity in declarations:
+            if isinstance(entity, (Door, Window)) and entity.wall_id not in wall_ids:
+                rejected.append(RejectedLayoutLine(line_number, f"missing wall_{entity.wall_id}"))
+                continue
+            entities[type(entity)].append(entity)
+
+        self.rejected_lines = tuple(sorted(rejected, key=lambda issue: issue.line_number))
+        if strict and self.rejected_lines:
+            raise LayoutParseError(self.rejected_lines)
+        self.walls.extend(entities[Wall])
+        self.doors.extend(entities[Door])
+        self.windows.extend(entities[Window])
+        self.bboxes.extend(entities[Bbox])
 
     def to_boxes(self):
         boxes = []
