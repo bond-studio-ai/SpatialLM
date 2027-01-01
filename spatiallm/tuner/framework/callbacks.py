@@ -3,6 +3,7 @@ import sys
 import json
 import time
 from datetime import timedelta
+from enum import Enum, auto
 from typing import TYPE_CHECKING, Any, Optional
 from concurrent.futures import ThreadPoolExecutor
 from typing_extensions import override
@@ -14,7 +15,6 @@ from .utils import has_length
 
 if TYPE_CHECKING:
     from transformers import (
-        ProcessorMixin,
         TrainingArguments,
         TrainerState,
         TrainerControl,
@@ -32,30 +32,45 @@ logger = logging.get_logger(__name__)
 TRAINER_LOG = "trainer_log.jsonl"
 
 
+class LogMode(Enum):
+    IDLE = auto()
+    TRAINING = auto()
+    PREDICTING = auto()
+
+
 class LogCallback(TrainerCallback):
-    r"""A callback for logging training and evaluation status."""
+    r"""Training owns the log during nested evaluation. Standalone prediction owns its own run."""
 
     def __init__(self) -> None:
-        # Progress
-        self.start_time = 0
-        self.cur_steps = 0
-        self.max_steps = 0
-        self.elapsed_time = ""
-        self.remaining_time = ""
         self.thread_pool: Optional[ThreadPoolExecutor] = None
-        # Status
-        self.aborted = False
-        self.do_train = False
+        self._reset()
 
     def _set_abort(self, signum, frame) -> None:
         self.aborted = True
 
-    def _reset(self, max_steps: int = 0) -> None:
-        self.start_time = time.time()
+    def _reset(self) -> None:
+        self.mode = LogMode.IDLE
+        self.aborted = False
+        self.start_time = 0.0
         self.cur_steps = 0
-        self.max_steps = max_steps
+        self.max_steps = 0
         self.elapsed_time = ""
         self.remaining_time = ""
+
+    def _begin(self, mode: LogMode, args: "TrainingArguments", steps: int) -> None:
+        self._finish()
+        if args.should_save:
+            os.makedirs(args.output_dir, exist_ok=True)
+            self.thread_pool = ThreadPoolExecutor(max_workers=1)
+        self.mode = mode
+        self.start_time = time.time()
+        self.max_steps = steps
+
+    def _finish(self) -> None:
+        if self.thread_pool is not None:
+            self.thread_pool.shutdown(wait=True)
+            self.thread_pool = None
+        self._reset()
 
     def _timing(self, cur_steps: int) -> None:
         cur_time = time.time()
@@ -69,15 +84,6 @@ class LogCallback(TrainerCallback):
     def _write_log(self, output_dir: str, logs: dict[str, Any]) -> None:
         with open(os.path.join(output_dir, TRAINER_LOG), "a", encoding="utf-8") as f:
             f.write(json.dumps(logs) + "\n")
-
-    def _create_thread_pool(self, output_dir: str) -> None:
-        os.makedirs(output_dir, exist_ok=True)
-        self.thread_pool = ThreadPoolExecutor(max_workers=1)
-
-    def _close_thread_pool(self) -> None:
-        if self.thread_pool is not None:
-            self.thread_pool.shutdown(wait=True)
-            self.thread_pool = None
 
     @override
     def on_init_end(
@@ -105,10 +111,7 @@ class LogCallback(TrainerCallback):
         control: "TrainerControl",
         **kwargs,
     ):
-        if args.should_save:
-            self.do_train = True
-            self._reset(max_steps=state.max_steps)
-            self._create_thread_pool(output_dir=args.output_dir)
+        self._begin(LogMode.TRAINING, args, state.max_steps)
 
     @override
     def on_train_end(
@@ -118,7 +121,8 @@ class LogCallback(TrainerCallback):
         control: "TrainerControl",
         **kwargs,
     ):
-        self._close_thread_pool()
+        if self.mode is LogMode.TRAINING:
+            self._finish()
 
     @override
     def on_substep_end(
@@ -152,8 +156,8 @@ class LogCallback(TrainerCallback):
         control: "TrainerControl",
         **kwargs,
     ):
-        if not self.do_train:
-            self._close_thread_pool()
+        if self.mode is not LogMode.TRAINING:
+            self._finish()
 
     @override
     def on_predict(
@@ -163,8 +167,8 @@ class LogCallback(TrainerCallback):
         control: "TrainerControl",
         **kwargs,
     ):
-        if not self.do_train:
-            self._close_thread_pool()
+        if self.mode is not LogMode.TRAINING:
+            self._finish()
 
     @override
     def on_log(
@@ -174,7 +178,7 @@ class LogCallback(TrainerCallback):
         control: "TrainerControl",
         **kwargs,
     ):
-        if not args.should_save:
+        if not args.should_save or self.thread_pool is None:
             return
 
         self._timing(cur_steps=state.global_step)
@@ -202,8 +206,7 @@ class LogCallback(TrainerCallback):
 
         logs = {k: v for k, v in logs.items() if v is not None}
 
-        if self.thread_pool is not None:
-            self.thread_pool.submit(self._write_log, args.output_dir, logs)
+        self.thread_pool.submit(self._write_log, args.output_dir, logs)
 
     @override
     def on_prediction_step(
@@ -213,10 +216,11 @@ class LogCallback(TrainerCallback):
         control: "TrainerControl",
         **kwargs,
     ):
-        if self.do_train:
+        if self.mode is LogMode.TRAINING:
             return
 
         if self.aborted:
+            self._finish()
             sys.exit(0)
 
         if not args.should_save:
@@ -224,9 +228,8 @@ class LogCallback(TrainerCallback):
 
         eval_dataloader = kwargs.pop("eval_dataloader", None)
         if has_length(eval_dataloader):
-            if self.max_steps == 0:
-                self._reset(max_steps=len(eval_dataloader))
-                self._create_thread_pool(output_dir=args.output_dir)
+            if self.mode is LogMode.IDLE:
+                self._begin(LogMode.PREDICTING, args, len(eval_dataloader))
 
             self._timing(cur_steps=self.cur_steps + 1)
             if self.cur_steps % 5 == 0 and self.thread_pool is not None:
